@@ -1,112 +1,155 @@
 
 package com.denizfm.dj
 
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
-import java.nio.ByteBuffer
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.Base64
 
-class StreamEncoder {
+enum class RadioServer {
+    ICECAST,
+    SHOUTCAST_V1,
+    SHOUTCAST_V2
+}
 
-    private var encoder: MediaCodec? = null
+data class StreamConfig(
+    val host: String,
+    val port: Int,
+    val password: String,
+    val mount: String = "/live",
+    val server: RadioServer = RadioServer.ICECAST,
+    val streamId: Int = 1
+)
 
-    fun start(
-        sampleRate: Int = 44100,
-        bitRate: Int = 128000
-    ): Boolean {
+class StreamClient {
+
+    private var socket: Socket? = null
+    private var output: java.io.OutputStream? = null
+
+    @Synchronized
+    fun connect(config: StreamConfig): String {
         return try {
-            val format = MediaFormat.createAudioFormat(
-                MediaFormat.MIMETYPE_AUDIO_AAC,
-                sampleRate,
-                1
-            )
+            require(config.host.isNotBlank())
+            require(config.port in 1..65535)
+            require(config.password.isNotBlank())
 
-            format.setInteger(
-                MediaFormat.KEY_AAC_PROFILE,
-                MediaCodecInfo.CodecProfileLevel.AACObjectLC
-            )
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            val targetPort =
+                if (config.server == RadioServer.SHOUTCAST_V1 ||
+                    config.server == RadioServer.SHOUTCAST_V2
+                ) config.port + 1 else config.port
 
-            encoder = MediaCodec.createEncoderByType(
-                MediaFormat.MIMETYPE_AUDIO_AAC
+            val connection = Socket()
+            connection.connect(
+                InetSocketAddress(config.host, targetPort),
+                10000
             )
+            connection.soTimeout = 10000
 
-            encoder?.configure(
-                format,
-                null,
-                null,
-                MediaCodec.CONFIGURE_FLAG_ENCODE
-            )
+            socket = connection
+            output = connection.getOutputStream()
 
-            encoder?.start()
-            true
+            when (config.server) {
+                RadioServer.ICECAST -> connectIcecast(config)
+                RadioServer.SHOUTCAST_V1 ->
+                    connectShoutcast(config, false)
+                RadioServer.SHOUTCAST_V2 ->
+                    connectShoutcast(config, true)
+            }
         } catch (e: Exception) {
-            stop()
-            false
+            disconnect()
+            "Bağlantı hatası: ${e.message ?: "Bilinmeyen hata"}"
         }
     }
 
-    fun encode(pcm: ByteArray): List<ByteArray> {
-        val codec = encoder ?: return emptyList()
-        val output = mutableListOf<ByteArray>()
-
-        try {
-            val inputIndex = codec.dequeueInputBuffer(10000)
-
-            if (inputIndex >= 0) {
-                val inputBuffer = codec.getInputBuffer(inputIndex)
-
-                if (inputBuffer != null && pcm.size <= inputBuffer.capacity()) {
-                    inputBuffer.clear()
-                    inputBuffer.put(pcm)
-
-                    codec.queueInputBuffer(
-                        inputIndex,
-                        0,
-                        pcm.size,
-                        System.nanoTime() / 1000,
-                        0
-                    )
-                }
-            }
-
-            val info = MediaCodec.BufferInfo()
-
-            while (true) {
-                val outputIndex = codec.dequeueOutputBuffer(info, 0)
-
-                if (outputIndex < 0) break
-
-                val buffer = codec.getOutputBuffer(outputIndex)
-
-                if (buffer != null && info.size > 0) {
-                    val data = ByteArray(info.size)
-                    buffer.position(info.offset)
-                    buffer.limit(info.offset + info.size)
-                    buffer.get(data)
-                    output.add(data)
-                }
-
-                codec.releaseOutputBuffer(outputIndex, false)
-            }
-        } catch (_: Exception) {
+    private fun connectIcecast(config: StreamConfig): String {
+        val mount = if (config.mount.startsWith("/")) {
+            config.mount
+        } else {
+            "/${config.mount}"
         }
 
-        return output
+        val credentials = Base64.getEncoder().encodeToString(
+            "source:${config.password}".toByteArray(Charsets.UTF_8)
+        )
+
+        val request = buildString {
+            append("SOURCE $mount HTTP/1.0\r\n")
+            append("Authorization: Basic $credentials\r\n")
+            append("Content-Type: audio/aac\r\n")
+            append("User-Agent: DenizFM-DJ/1.0\r\n")
+            append("\r\n")
+        }
+
+        output!!.write(request.toByteArray(Charsets.UTF_8))
+        output!!.flush()
+
+        val response = readResponse()
+
+        return if (response.contains("200")) {
+            "Bağlandı"
+        } else {
+            disconnect()
+            "Icecast reddetti: $response"
+        }
     }
 
-    fun stop() {
+    private fun connectShoutcast(
+        config: StreamConfig,
+        useStreamId: Boolean
+    ): String {
+        val password = if (useStreamId) {
+            require(config.streamId > 0)
+            "${config.password}:#${config.streamId}"
+        } else {
+            config.password
+        }
+
+        output!!.write(
+            (password + "\r\n").toByteArray(Charsets.UTF_8)
+        )
+        output!!.flush()
+
+        val response = readResponse()
+
+        return if (response.startsWith("OK")) {
+            "Bağlandı"
+        } else {
+            disconnect()
+            "SHOUTcast reddetti: $response"
+        }
+    }
+
+    private fun readResponse(): String {
+        val input = socket!!.getInputStream()
+        val result = StringBuilder()
+
+        while (result.length < 2048) {
+            val value = input.read()
+            if (value == -1 || value == '\n'.code) break
+            if (value != '\r'.code) result.append(value.toChar())
+        }
+
+        return result.toString()
+    }
+
+    @Synchronized
+    fun sendAudio(data: ByteArray) {
+        output?.write(data)
+        output?.flush()
+    }
+
+    @Synchronized
+    fun disconnect() {
         try {
-            encoder?.stop()
+            output?.close()
         } catch (_: Exception) {
         }
 
         try {
-            encoder?.release()
+            socket?.close()
         } catch (_: Exception) {
         }
 
-        encoder = null
+        output = null
+        socket = null
     }
 }
